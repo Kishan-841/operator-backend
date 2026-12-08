@@ -1,6 +1,7 @@
 import { Server } from 'socket.io';
 import jwt from 'jsonwebtoken';
 import prisma from '../config/db.js';
+import { frontendOrigins } from '../utils/frontendOrigins.js';
 
 // Map<userId, Set<socketId>> — a user may be connected from multiple devices.
 const userSockets = new Map();
@@ -17,7 +18,7 @@ let io = null;
 export const initializeSocket = (server) => {
   io = new Server(server, {
     cors: {
-      origin: process.env.FRONTEND_URL || 'http://localhost:3001',
+      origin: frontendOrigins(),
       credentials: true,
     },
   });
