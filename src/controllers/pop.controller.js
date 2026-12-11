@@ -286,13 +286,69 @@ export const bulkCreatePopLocations = async (req, res) => {
   }
 };
 
+const has = (v) => v !== undefined && v !== null && String(v).trim() !== '';
+
+// "POP or Junction" cell → 'POP' | 'JN' | undefined (unrecognised).
+const parseKind = (v) => {
+  const k = String(v).trim().toLowerCase();
+  if (['pop'].includes(k)) return 'POP';
+  if (['junction', 'jn', 'jc'].includes(k)) return 'JN';
+  return undefined;
+};
+
 /**
- * POST /api/pop-locations/bulk-update { rows: [{ popCode, name, latitude,
- * longitude, popType?, junctionType? }] } — edit existing locations from a
- * spreadsheet (the "Update existing POPs" mode). Rows are matched by ID; the
- * ID itself can't be changed here. Each row replaces the location's name,
- * coordinates and type; unchanged rows are counted, not written. Switching POP
- * ↔ junction moves the row to the other ID series (reported in `recoded`).
+ * Work out a bulk-update row's new type from whichever type columns it has.
+ * Returns { popType, junctionType } to apply, {} for "keep", or { error }.
+ *  - Type: any allowed value; its list decides POP vs Junction.
+ *  - POP Type / Junction Type (the export layout): value must fit that column.
+ *  - POP or Junction alone: fine if it matches the current kind; switching
+ *    kind needs the new type in the same row.
+ */
+const resolveTypeUpdate = (raw, current) => {
+  const kind = has(raw.kind) ? parseKind(raw.kind) : null;
+  if (kind === undefined) return { error: `"POP or Junction" must be POP or Junction (got "${String(raw.kind).trim()}").` };
+  if (has(raw.popType) && has(raw.junctionType)) return { error: typeError.both };
+
+  let typeKind = null;
+  let typeValue = null;
+  if (has(raw.type)) {
+    const pop = canonicalType(raw.type, POP_TYPES);
+    const jn = canonicalType(raw.type, JUNCTION_TYPES);
+    if (!pop && !jn) {
+      return { error: `Type "${String(raw.type).trim()}" isn't allowed. POP types: ${POP_TYPES.join(', ')}. Junction types: ${JUNCTION_TYPES.join(', ')}.` };
+    }
+    [typeKind, typeValue] = pop ? ['POP', pop] : ['JN', jn];
+  } else if (has(raw.popType)) {
+    typeValue = canonicalType(raw.popType, POP_TYPES);
+    if (!typeValue) return { error: typeError.popType };
+    typeKind = 'POP';
+  } else if (has(raw.junctionType)) {
+    typeValue = canonicalType(raw.junctionType, JUNCTION_TYPES);
+    if (!typeValue) return { error: typeError.junctionType };
+    typeKind = 'JN';
+  }
+
+  if (typeKind) {
+    if (kind && kind !== typeKind) {
+      return { error: `"${typeValue}" is a ${typeKind === 'POP' ? 'POP' : 'junction'} type, but the row says ${kind === 'POP' ? 'POP' : 'Junction'}.` };
+    }
+    return typeKind === 'POP' ? { popType: typeValue, junctionType: null } : { popType: null, junctionType: typeValue };
+  }
+  if (kind && kind !== seriesFor(current)) {
+    return { error: `Switching to ${kind === 'POP' ? 'a POP' : 'a junction'} needs its Type in the same row.` };
+  }
+  return {};
+};
+
+/**
+ * POST /api/pop-locations/bulk-update { rows: [{ row?, popCode, name?,
+ * latitude?, longitude?, kind?, type?, popType?, junctionType? }] } — edit
+ * existing locations from a spreadsheet, matched by POP ID. Only the fields a
+ * row sends are changed; a missing field or blank cell keeps the current value
+ * (so a sheet with just "POP ID" + "Name" renames and touches nothing else).
+ * The ID itself can't be changed here. Switching POP ↔ junction moves the row
+ * to the other ID series (reported in `recoded`). `row` is the spreadsheet row
+ * number for messages (falls back to the 1-based position).
  * Returns { updated, unchanged, recoded: [{ row, name, from, to }], errors }.
  */
 export const bulkUpdatePopLocations = async (req, res) => {
@@ -303,15 +359,14 @@ export const bulkUpdatePopLocations = async (req, res) => {
     }
 
     const errors = [];
-    const candidates = []; // { row, code, data }
+    const candidates = []; // { row, code, raw }
     const seenCodes = new Set();
-    const seenNames = new Map(); // lowercased name → code claiming it in this file
     rows.forEach((raw, i) => {
-      const row = i + 1;
-      const name = String(raw?.name || '').trim();
+      const row = Number.isInteger(raw?.row) ? raw.row : i + 1;
+      const name = has(raw?.name) ? String(raw.name).trim() : '';
       const code = normalizeCode(raw?.popCode);
       if (!code) {
-        errors.push({ row, name, reason: 'The ID is missing — new locations go through "Add new POPs".' });
+        errors.push({ row, name, reason: 'The POP ID is missing — every row needs one (new locations go through Bulk add).' });
         return;
       }
       if (seenCodes.has(code)) {
@@ -319,54 +374,88 @@ export const bulkUpdatePopLocations = async (req, res) => {
         return;
       }
       seenCodes.add(code);
-      const { data, error } = parseImportRow(raw);
-      if (error) {
-        errors.push({ row, name, reason: error });
-        return;
-      }
-      const other = seenNames.get(data.name.toLowerCase());
-      if (other) {
-        errors.push({ row, name, reason: `The name is also used by ${other} in this file.` });
-        return;
-      }
-      seenNames.set(data.name.toLowerCase(), code);
-      candidates.push({ row, code, data });
+      candidates.push({ row, code, raw: raw || {} });
     });
 
     const byCode = new Map(
       (await prisma.popLocation.findMany({ where: { popCode: { in: candidates.map((c) => c.code) } } })).map((p) => [p.popCode, p]),
     );
-    const nameOwners = await prisma.popLocation.findMany({
-      where: { name: { in: candidates.map((c) => c.data.name), mode: 'insensitive' } },
-      select: { id: true, name: true, popCode: true },
-    });
+
+    // Build each row's new values on top of the current ones.
+    const planned = []; // { row, current, next }
+    for (const { row, code, raw } of candidates) {
+      const current = byCode.get(code);
+      const fail = (reason) => errors.push({ row, name: has(raw.name) ? String(raw.name).trim() : current?.name || '', reason });
+      if (!current) {
+        fail(`No location has the ID ${code}.`);
+        continue;
+      }
+      const next = { name: current.name, latitude: current.latitude, longitude: current.longitude, popType: current.popType, junctionType: current.junctionType };
+      if (has(raw.name)) next.name = String(raw.name).trim();
+      if (has(raw.latitude)) {
+        const lat = Number(raw.latitude);
+        if (!isValidCoord(lat, 90)) {
+          fail('Latitude must be a number between -90 and 90.');
+          continue;
+        }
+        next.latitude = lat;
+      }
+      if (has(raw.longitude)) {
+        const lng = Number(raw.longitude);
+        if (!isValidCoord(lng, 180)) {
+          fail('Longitude must be a number between -180 and 180.');
+          continue;
+        }
+        next.longitude = lng;
+      }
+      const typeUpdate = resolveTypeUpdate(raw, current);
+      if (typeUpdate.error) {
+        fail(typeUpdate.error);
+        continue;
+      }
+      Object.assign(next, typeUpdate);
+      planned.push({ row, current, next });
+    }
+
+    // Names stay unique: against other locations and against other rows here.
+    const renamed = planned.filter((p) => p.next.name !== p.current.name);
+    const nameOwners = renamed.length
+      ? await prisma.popLocation.findMany({
+          where: { name: { in: renamed.map((p) => p.next.name), mode: 'insensitive' } },
+          select: { id: true, name: true, popCode: true },
+        })
+      : [];
+    const claimed = new Map(); // lowercased new name → ID of the row claiming it
 
     let updated = 0;
     let unchanged = 0;
     const recoded = [];
     const same = (a, b) => a === b || (a == null && b == null);
-    for (const { row, code, data } of candidates) {
-      const current = byCode.get(code);
-      if (!current) {
-        errors.push({ row, name: data.name, reason: `No location has the ID ${code}.` });
-        continue;
-      }
-      const clash = nameOwners.find((o) => o.id !== current.id && o.name.toLowerCase() === data.name.toLowerCase());
-      if (clash) {
-        errors.push({ row, name: data.name, reason: `The name is already used by ${clash.popCode || 'another location'}.` });
-        continue;
+    for (const { row, current, next } of planned) {
+      if (next.name !== current.name) {
+        const key = next.name.toLowerCase();
+        const clash = nameOwners.find((o) => o.id !== current.id && o.name.toLowerCase() === key);
+        if (clash) {
+          errors.push({ row, name: next.name, reason: `The name is already used by ${clash.popCode || 'another location'}.` });
+          continue;
+        }
+        if (claimed.has(key)) {
+          errors.push({ row, name: next.name, reason: `The name is also used by ${claimed.get(key)} in this file.` });
+          continue;
+        }
+        claimed.set(key, current.popCode);
       }
       const fields = ['name', 'latitude', 'longitude', 'popType', 'junctionType'];
       const changes = fields
-        .filter((f) => !same(current[f], data[f]))
-        .map((f) => ({ field: f, from: current[f] ?? null, to: data[f] ?? null }));
+        .filter((f) => !same(current[f], next[f]))
+        .map((f) => ({ field: f, from: current[f] ?? null, to: next[f] ?? null }));
       if (!changes.length) {
         unchanged += 1;
         continue;
       }
       const saved = await prisma.$transaction(async (tx) => {
-        const popCode = codeMatchesSeries(current.popCode, seriesFor(data)) ? undefined : await generateLocationCode(tx, data);
-        return tx.popLocation.update({ where: { id: current.id }, data: { ...data, ...(popCode ? { popCode } : {}) } });
+        const popCode = codeMatchesSeries(current.popCode, seriesFor(next)) ? undefined : await generateLocationCode(tx, next);
+        return tx.popLocation.update({ where: { id: current.id }, data: { ...next, ...(popCode ? { popCode } : {}) } });
       });
       if (saved.popCode !== current.popCode) {
         recoded.push({ row, name: saved.name, from: current.popCode, to: saved.popCode });

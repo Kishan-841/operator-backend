@@ -1718,6 +1718,62 @@ test('bulk add refuses rows that carry an ID; bulk update edits rows matched by 
   assert.equal(forbidden.status, 403);
 });
 
+test('bulk update changes only the columns a row carries; blanks and missing columns keep values', async () => {
+  await prisma.counter.deleteMany({ where: { key: { in: ['POP', 'JN'] } } });
+  await request('POST', '/api/pop-locations/bulk', {
+    token: tokens.feasibility,
+    body: { rows: [
+      { name: 'Alpha', latitude: 19, longitude: 72, popType: '10G' }, // POP-001
+      { name: 'Beta', latitude: 18, longitude: 73, junctionType: 'JC 48F' }, // JN-001
+      { name: 'Gamma', latitude: 17, longitude: 74, popType: '1G' }, // POP-002
+    ] },
+  });
+  const up = await request('POST', '/api/pop-locations/bulk-update', {
+    token: tokens.feasibility,
+    body: { rows: [
+      { row: 2, popCode: 'POP-001', name: 'Alpha renamed' }, // name only
+      { row: 3, popCode: 'JN-001', type: 'jc 96f', latitude: '' }, // type only; blank latitude kept
+      { row: 4, popCode: 'POP-002', kind: 'Junction', type: '4w FTA' }, // switch kind with its type
+      { row: 5, popCode: 'POP-001', name: 'dup' }, // repeated ID
+    ] },
+  });
+  assert.equal(up.status, 200);
+  assert.equal(up.body.updated, 3);
+  assert.deepEqual(up.body.recoded, [{ row: 4, name: 'Gamma', from: 'POP-002', to: 'JN-002' }]);
+  assert.deepEqual(up.body.errors.map((e) => e.row), [5], 'errors carry the spreadsheet row');
+
+  const list = (await request('GET', '/api/pop-locations', { token: tokens.feasibility })).body.items;
+  const byCode = Object.fromEntries(list.map((p) => [p.popCode, p]));
+  assert.deepEqual(
+    { name: byCode['POP-001'].name, lat: byCode['POP-001'].latitude, type: byCode['POP-001'].popType },
+    { name: 'Alpha renamed', lat: 19, type: '10G' },
+    'only the name changed',
+  );
+  assert.equal(byCode['JN-001'].junctionType, 'JC 96F');
+  assert.equal(byCode['JN-001'].latitude, 18, 'blank cell keeps the value');
+  assert.equal(byCode['JN-002'].junctionType, '4w FTA');
+  assert.equal(byCode['JN-002'].popType, null);
+
+  // One bad row per request (a repeated ID would be rejected for that instead).
+  const reasons = [];
+  for (const row of [
+    { popCode: 'POP-001', type: '5G' }, // not an allowed type
+    { popCode: 'POP-001', kind: 'Junction' }, // switching kind without a type
+    { popCode: 'JN-001', kind: 'POP', type: 'JC 48F' }, // type contradicts kind
+    { popCode: 'JN-001', kind: 'Tower' }, // unknown kind
+    { popCode: 'JN-001', popType: '10G', junctionType: 'JC 48F' }, // both type columns
+  ]) {
+    const bad = await request('POST', '/api/pop-locations/bulk-update', { token: tokens.feasibility, body: { rows: [row] } });
+    assert.equal(bad.body.updated, 0);
+    reasons.push(bad.body.errors[0]?.reason);
+  }
+  assert.match(reasons[0], /isn't allowed.*POP types: 1G.*Junction types: 2w Compass/);
+  assert.match(reasons[1], /needs its Type/);
+  assert.match(reasons[2], /junction type, but the row says POP/);
+  assert.match(reasons[3], /must be POP or Junction/);
+  assert.match(reasons[4], /not both/);
+});
+
 test('new POPs get sequential POP IDs (single create and bulk import) and are searchable by ID', async () => {
   await prisma.counter.deleteMany({ where: { key: { in: ['POP', 'JN'] } } });
   const one = await request('POST', '/api/pop-locations', { token: tokens.feasibility, body: { ...popBody, name: 'POP Coded' } });
